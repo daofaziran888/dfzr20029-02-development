@@ -75,8 +75,62 @@ npm run dev
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
 - 各模块的校验和状态流转位于对应的服务文件中。
-- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
+- 列表接口统一返回 `{ items, total, page, size, summary }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 信息源管理：分页性能、导出一致性与交接名单
+
+### 真分页与请求预算
+
+- 工作台列表按 `id` 升序做服务端分页，默认每页 20 条（可选 20/50/100），
+  首屏只发一次 `GET /api/source?page=1&size=20`，不会像旧版那样用 `size=200`
+  循环取完全部页（401 条时冷启动会连发 3 页），也没有任何定时预取余页。
+- 前端为每次翻页/查询维护请求代际并取消上一个在途请求；旧条件的晚到响应
+  会被直接丢弃，计数、列表始终对应最新生效条件。
+- `summary` 是当前筛选全集的状态计数，顶部统计卡和状态图例不再只统计当前页。
+
+### 导出与筛选快照
+
+- 点击「查询」后筛选条件才成为已生效快照；翻页只改页码，不改变导出范围。
+  点击「导出信息源清单」时固定使用该快照，因此之后继续翻页不会改变导出编号。
+- `GET /api/{module}/export` 的 CSV 列序固定为
+  `id, 源名称, 源类型, URL, 采集频率, 负责人, 是否启用, 备注, status`，
+  行按编号升序，每个编号恰好一次；空结果只输出表头（含 BOM）。
+- 中断续取走 `GET /api/{module}/export/segments?<筛选>&after_id=<末个已取编号>&limit=<n>`，
+  返回同列序的 JSON 分段；用已有 CSV 最后一个编号作为 `after_id` 即可续取，
+  表头列序与编号排列保持兼容。
+
+### 交接号与可复核名单（`source` 模块）
+
+交接把一次导出领取变成不可变、可校验的名单版本，接口前缀 `/api/source/handover`：
+
+| 接口 | 作用 |
+| --- | --- |
+| `POST /claims` `{spec, claimer, note}` | 按当前筛选冻结第 1 版名单（编号、列序、整行快照、CSV SHA-256），返回交接号 `HJ-YYYYMMDD-XXXX` |
+| `GET /{handover_no}` | 查看交接号下所有版本与相对当前数据的范围漂移（移出/新增编号） |
+| `GET /{no}/revisions/{rev}/segments/{seq}?size=100` | 取冻结版本的分段（首段即第 0 段） |
+| `GET /{no}/revisions/{rev}/csv` | 下载该冻结版本的完整 CSV（响应头带交接号、版本、指纹） |
+| `POST /{no}/complete` | 完成已领取的旧名单：旧版本按领取时快照完整交付，不受后续撤回/新增影响 |
+| `POST /{no}/revoke` | 撤销本次领取，在**同一交接号**下按最新数据重新确认下一版，并返回新旧版本对账 |
+| `POST /{no}/revisions/{rev}/verify` `{csv}` | 上传 CSV，按表头列序、编号序列、逐单元格比对指纹版本 |
+| `GET /api/handover/{handover_no}` | 下游点名系统仅凭交接号查询当前版本与对账说明 |
+
+撤销重确认的对账（`reconciliation.downstream.notice`）会明确交代下游：
+仍在新版范围内的旧编号，其此前点名核对继续有效；被撤回/移出的编号，
+此前核对自新版起失效并须从点名册移除；新增编号待核对。新旧两版不得各取一半拼接。
+`source` 模块的交接有效范围默认排除状态为「已撤回」的记录
+（普通列表/导出仍展示全部匹配行与状态列）。
+
+### 准备 401 条压测来源
+
+```bash
+cd backend
+WORKBENCH_DB="$PWD/runtime/workbench.sqlite3" .venv/bin/python scripts/seed_source_401.py --reset
+```
+
+脚本写入 401 条按编号排列的来源（id 1..401），其余模块种子不变；
+末条名称为 `末条唯一来源-401`，可直接用于“只匹配末条来源名称”的竞态场景。
+不传 `--reset` 时幂等；也可用 `--count` / `--last-name` 自定义。
 
 ## 工作台使用
 

@@ -1,9 +1,68 @@
 """模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。"""
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import dataclass
 from typing import Any
 
 from app.store import store
+
+
+@dataclass(frozen=True)
+class QuerySpec:
+    """一次列表/导出/交接共用的筛选条件快照。
+
+    筛选字段名来自模块的 ``LIST_FIELDS``，键顺序固定后可生成稳定指纹，
+    保证“点击导出时的筛选范围”“列表当前页”“交接名单版本”引用同一份条件。
+    """
+
+    filters: dict[str, str]
+    keyword: str = ""
+    status: str = ""
+
+    def canonical(self) -> dict[str, Any]:
+        return {
+            "filters": {key: value for key, value in sorted(self.filters.items()) if value},
+            "keyword": self.keyword or "",
+            "status": self.status or "",
+        }
+
+    def fingerprint(self) -> str:
+        raw = json.dumps(self.canonical(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def to_params(self) -> dict[str, str]:
+        """转成列表接口的 query 参数（不含分页）。"""
+        params: dict[str, str] = {}
+        for key, value in sorted(self.filters.items()):
+            if value:
+                params[key] = value
+        if self.keyword:
+            params["keyword"] = self.keyword
+        if self.status:
+            params["status"] = self.status
+        return params
+
+
+def spec_from_params(
+    list_fields: list[str],
+    query_params: dict[str, Any],
+    *,
+    keyword: str | None = None,
+    status: str | None = None,
+) -> QuerySpec:
+    """从请求 query 参数构造 QuerySpec；只保留模块声明过的筛选字段。"""
+    filters = {
+        key: str(value).strip()
+        for key, value in query_params.items()
+        if key in list_fields and str(value).strip()
+    }
+    return QuerySpec(
+        filters=filters,
+        keyword=(keyword or "").strip(),
+        status=(status or "").strip(),
+    )
 
 
 class BaseModuleService:
@@ -15,6 +74,40 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 交接名单的有效范围：进入“点名册”前排除这些终态（如信息源的「已撤回」）。
+    # 普通列表/导出仍按筛选条件返回全部匹配行，状态列照常展示撤回记录。
+    ROSTER_EXCLUDED_STATUSES: list[str] = []
+
+    def query_rows(self, spec: QuerySpec) -> list[dict[str, Any]]:
+        """按筛选条件返回全部匹配行，始终按编号升序（编号是分页/导出/交接的稳定游标）。"""
+        rows = list(store.rows(self.MODULE))
+        rows.sort(key=lambda row: int(row.get("id", 0) or 0))
+        for field, expected in spec.filters.items():
+            if field in self.LIST_FIELDS:
+                needle = expected.casefold()
+                rows = [
+                    row for row in rows
+                    if needle in str(row.get(field, "")).casefold()
+                ]
+        if spec.keyword and self.LIST_FIELDS:
+            field = self.LIST_FIELDS[0]
+            needle = spec.keyword.casefold()
+            rows = [row for row in rows if needle in str(row.get(field, "")).casefold()]
+        if spec.status:
+            rows = [row for row in rows if row.get("status") == spec.status]
+        return rows
+
+    def roster_rows(self, spec: QuerySpec) -> list[dict[str, Any]]:
+        """交接名单实际采用的行集：筛选匹配且不在模块声明的排除终态中。"""
+        rows = self.query_rows(spec)
+        if self.ROSTER_EXCLUDED_STATUSES:
+            excluded = set(self.ROSTER_EXCLUDED_STATUSES)
+            rows = [row for row in rows if row.get("status") not in excluded]
+        return rows
+
+    def status_summary(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """对当前筛选全集做状态计数（不是当前页），供列表顶部统计与图例使用。"""
+        return {status: sum(1 for row in rows if row.get("status") == status) for status in self.STATUS_ORDER}
 
     def list_entries(
         self,
@@ -25,18 +118,12 @@ class BaseModuleService:
         page: int = 1,
         size: int = 20,
     ) -> tuple[list[dict[str, Any]], int]:
-        rows = list(store.rows(self.MODULE))
-        for field, expected in (filters or {}).items():
-            if field in self.LIST_FIELDS:
-                rows = [
-                    row for row in rows
-                    if expected.casefold() in str(row.get(field, "")).casefold()
-                ]
-        if keyword and self.LIST_FIELDS:
-            field = self.LIST_FIELDS[0]
-            rows = [row for row in rows if keyword.casefold() in str(row.get(field, "")).casefold()]
-        if status:
-            rows = [row for row in rows if row.get("status") == status]
+        spec = QuerySpec(
+            filters={k: str(v).strip() for k, v in (filters or {}).items() if str(v).strip()},
+            keyword=(keyword or "").strip(),
+            status=(status or "").strip(),
+        )
+        rows = self.query_rows(spec)
         total = len(rows)
         start = (page - 1) * size
         return rows[start:start + size], total

@@ -26,6 +26,7 @@ export type PageResult = {
   total: number
   page: number
   size: number
+  summary?: Record<string, number>
 }
 
 export type ActionResult = {

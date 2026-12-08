@@ -19,6 +19,13 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            # 交接名单：同一交接号下的每个不可变版本（领取快照 / 撤销后重新确认的新版本）。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS handover_revisions ("
+                "handover_no TEXT NOT NULL, rev INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "PRIMARY KEY (handover_no, rev))"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [

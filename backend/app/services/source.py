@@ -14,3 +14,5 @@ class SourceService(BaseModuleService):
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"提交确认": "待确认", "提交信息源": "已确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
+    # 已撤回的信息源离开交接点名范围；普通列表仍可按状态列看到它。
+    ROSTER_EXCLUDED_STATUSES = ["已撤回"]
